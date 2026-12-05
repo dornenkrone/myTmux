@@ -1,6 +1,6 @@
 # ~/.tmuxinator/rl.yml
 
-name: ros_antobot
+name: terrain_nav
 root: ~/Project/anto_ws/src/
 
 # Optional tmux socket
@@ -47,7 +47,7 @@ root: ~/Project/anto_ws/src/
 
 windows: 
   - preception:
-      root:  ~/Project/anto_ws/src/path_planner/script/preception
+      root:  ~/Project/anto_ws/src
       layout: even-horizontal
       panes:
         - editor:
@@ -58,7 +58,7 @@ windows:
           - clear
 
   - control:
-      root: ~/Project/anto_ws/src/path_planner/script/control
+      root: ~/Project/anto_ws/src
       layout: even-horizontal
       panes:
         - editor:
@@ -80,10 +80,3 @@ windows:
         # - conda activate torch
           - clear
 
-  - sysmon:
-      layout: even-horizontal
-      panes:
-        - sysmon:
-          - htop
-        - gpumon:
-          - python3 -m nvitop
