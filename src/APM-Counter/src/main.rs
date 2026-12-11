@@ -1,108 +1,199 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Show actions per minute in the tmux status bar.
+//!
+//! Started by config/plugins.conf with run-shell -b. Counts key and mouse
+//! button releases and mirrors the totals into the tmux user options @apm
+//! (last 60 seconds) and @apm_avg (average since start).
+//!
+//! Exits 0 if this tmux server already has a counter, 1 on any failure.
 
+use std::collections::VecDeque;
+use std::env;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
+use std::path::Path;
+use std::process::{exit, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::thread::sleep;
-use std::time::Duration;
-use std::fs;
-// use std::io::Write;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use rdev::{listen, Event, EventType, Key};
+use rdev::{listen, Button, EventType};
 
-#[derive(Debug, Default)]
-struct State {
-    shutdown: bool,
-    actions_count: u64,
-    elapsed: u64,              // 100ms ticks, resets every 600 ticks (1 min)
-    apm: u64,
-    average_elapsed: u64,      // 100ms ticks for average (resets at huge value)
-    average_apm: u64,
-    average_actions_count: u64,
+const WINDOW: Duration = Duration::from_secs(60);
+const REFRESH: Duration = Duration::from_secs(1);
+
+struct Counter {
+    started: Instant,
+    total: u64,
+    recent: VecDeque<Instant>,
 }
 
-/// Write the current APM and average to `/tmp/apm_counting`
-fn write_status(state: &State) {
-    let content = format!("apm: {} | avg: {}\n", state.apm, state.average_apm);
-    let _ = fs::write("/tmp/apm_counting", content); // ignore errors (e.g., permission)
-}
-
-fn callback(event: Event, state: &mut Arc<Mutex<State>>) {
-    match event.event_type {
-        EventType::KeyRelease(_) | EventType::ButtonRelease(_) => {
-            let mut state = state.lock().unwrap();
-
-            if let EventType::KeyRelease(key) = event.event_type {
-                if key == Key::End {
-                    state.shutdown = true;
-                    return;
-                }
-            }
-
-            state.actions_count += 1;
-            state.average_actions_count += 1;
+impl Counter {
+    fn new(now: Instant) -> Self {
+        Counter {
+            started: now,
+            total: 0,
+            recent: VecDeque::new(),
         }
-        _ => (),
+    }
+
+    fn record(&mut self, now: Instant) {
+        self.total += 1;
+        self.recent.push_back(now);
+    }
+
+    /// Actions in the last 60 seconds.
+    fn apm(&mut self, now: Instant) -> u64 {
+        while let Some(&oldest) = self.recent.front() {
+            if now.duration_since(oldest) < WINDOW {
+                break;
+            }
+            self.recent.pop_front();
+        }
+        self.recent.len() as u64
+    }
+
+    /// Average per minute since start. The first minute counts as a whole
+    /// one, so a few early key presses do not show up as a huge rate.
+    fn average(&self, now: Instant) -> u64 {
+        let elapsed = now.duration_since(self.started).max(WINDOW);
+        (self.total as f64 * 60.0 / elapsed.as_secs_f64()).round() as u64
     }
 }
 
+fn fail(message: &str) -> ! {
+    eprintln!("apm_counter: {message}");
+    exit(1);
+}
+
+/// The server PID is the second field of $TMUX: socket,pid,session.
+fn tmux_server_pid() -> Option<String> {
+    let tmux = env::var("TMUX").ok()?;
+    tmux.rsplit(',').nth(1).map(str::to_owned)
+}
+
+/// Use the X display the tmux server was started on.
+///
+/// run-shell passes on the current session's environment, which after an SSH
+/// attach names a forwarded display (or none), not this machine's keyboard.
+fn use_server_display() {
+    for name in ["DISPLAY", "XAUTHORITY"] {
+        let output = Command::new("tmux")
+            .args(["show-environment", "-g", name])
+            .stderr(Stdio::null())
+            .output();
+        let value = output.ok().and_then(|out| {
+            let line = String::from_utf8(out.stdout).ok()?;
+            let (_, value) = line.trim_end().split_once('=')?;
+            Some(value.to_owned())
+        });
+        match value {
+            Some(value) => env::set_var(name, value),
+            None => env::remove_var(name),
+        }
+    }
+}
+
+fn publish(apm: u64, average: u64) {
+    let (apm, average) = (apm.to_string(), average.to_string());
+    let _ = Command::new("tmux")
+        .args(["set", "-g", "@apm_avg", &average, ";"])
+        .args(["set", "-g", "@apm", &apm])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn main() {
-    let state = Arc::new(Mutex::new(State::default()));
-    
-    let state_clone = Arc::clone(&state);
-    std::thread::spawn(move || {
-        if let Err(error) = listen(move |e| callback(e, &mut state_clone.clone())) {
-            eprintln!("Listener error: {:?}", error);
-        }
+    let Some(server_pid) = tmux_server_pid() else {
+        fail("must be started from inside tmux");
+    };
+
+    // One counter per tmux server: reloading the config keeps the running one
+    // and its average. An abstract socket disappears with the process, so it
+    // cannot go stale.
+    let name = format!("tmux-apm-{server_pid}");
+    let _lock = match SocketAddr::from_abstract_name(name)
+        .and_then(|address| UnixListener::bind_addr(&address))
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => return,
+        Err(error) => fail(&format!("cannot create lock: {error}")),
+    };
+
+    use_server_display();
+
+    let counter = Arc::new(Mutex::new(Counter::new(Instant::now())));
+    let listener_counter = Arc::clone(&counter);
+    thread::spawn(move || {
+        let result = listen(move |event| {
+            match event.event_type {
+                // X reports horizontal scrolling as buttons 6 and 7.
+                EventType::ButtonRelease(Button::Unknown(6 | 7)) => (),
+                EventType::KeyRelease(_) | EventType::ButtonRelease(_) => {
+                    listener_counter.lock().unwrap().record(Instant::now());
+                }
+                _ => (),
+            }
+        });
+        // listen() only returns when it can no longer receive input.
+        fail(&format!("input listener stopped: {result:?}"));
     });
 
-    // --- Thread 2: APM counter (every 100ms) ---
-    let state_clone = Arc::clone(&state);
-    std::thread::spawn(move || {
-        loop {
-            let mut state_guard = state_clone.lock().unwrap();
-
-            if state_guard.shutdown {
-                break;
-            }
-
-            // Update 1‑minute APM
-            if state_guard.elapsed == 600 {
-                state_guard.apm = state_guard.actions_count;
-                state_guard.actions_count = 0;
-                state_guard.elapsed = 0;
-            } else {
-                state_guard.elapsed += 1;
-                let time = state_guard.elapsed as f64 / 10.0; // seconds? Actually 100ms ticks -> seconds
-                state_guard.apm = (state_guard.actions_count as f64 / time * 60.0) as u64;
-            }
-
-            // Update average (over a very long period, matching original logic)
-            if state_guard.average_elapsed == 600 * 60 * 60 {
-                state_guard.average_apm = state_guard.apm;
-                state_guard.average_actions_count = 0;
-                state_guard.average_elapsed = 0;
-            } else {
-                state_guard.average_elapsed += 1;
-                let time = state_guard.average_elapsed as f64 / 600.0; // minutes
-                state_guard.average_apm = if time > 0.0 {
-                    (state_guard.average_actions_count as f64 / time) as u64
-                } else {
-                    0
-                };
-            }
-
-            drop(state_guard);
-            sleep(Duration::from_millis(250));
+    let server = format!("/proc/{server_pid}");
+    let mut shown = None;
+    while Path::new(&server).exists() {
+        thread::sleep(REFRESH);
+        let now = Instant::now();
+        let current = {
+            let mut counter = counter.lock().unwrap();
+            (counter.apm(now), counter.average(now))
+        };
+        if shown != Some(current) {
+            publish(current.0, current.1);
+            shown = Some(current);
         }
-    });
+    }
+}
 
-    // --- Main thread: write status to file every 500ms ---
-    loop {
-        let state_guard = state.lock().unwrap();
-        if state_guard.shutdown {
-            break;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn steady_rate_is_reported_exactly() {
+        let start = Instant::now();
+        let mut counter = Counter::new(start);
+        // Two actions per second for three minutes is 120 APM.
+        for half_second in 1..=360 {
+            counter.record(start + Duration::from_millis(500 * half_second));
         }
-        write_status(&state_guard);
-        drop(state_guard);
-        sleep(Duration::from_millis(1000));
+        let now = start + secs(180);
+        assert_eq!(counter.apm(now), 120);
+        assert_eq!(counter.average(now), 120);
+    }
+
+    #[test]
+    fn old_actions_leave_apm_but_stay_in_average() {
+        let start = Instant::now();
+        let mut counter = Counter::new(start);
+        for _ in 0..60 {
+            counter.record(start);
+        }
+        assert_eq!(counter.apm(start + secs(59)), 60);
+        assert_eq!(counter.apm(start + secs(60)), 0);
+        assert_eq!(counter.average(start + secs(120)), 30);
+    }
+
+    #[test]
+    fn early_actions_do_not_spike() {
+        let start = Instant::now();
+        let mut counter = Counter::new(start);
+        counter.record(start);
+        assert_eq!(counter.apm(start + secs(1)), 1);
+        assert_eq!(counter.average(start + secs(1)), 1);
     }
 }

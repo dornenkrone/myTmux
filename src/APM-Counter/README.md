@@ -1,20 +1,30 @@
 # APM-Counter
 
-A simple APM counter on the top-right screen corner written in Rust.
-I'm using **eframe**, hence, **egui** for the Graphical User Interface (display), **rdev** for keyboard & mouse inputs, **tokio** for async tasks and Rust's standard library.
+Shows your actions per minute in the tmux status bar, as `APM 85/42`:
 
-## Explanations
+- the first number is the actions in the last 60 seconds
+- the second is the average per minute since the counter started, idle time included
 
-*Every keystroke will be taken when the App window isn't focused.*
+An action is the release of a key or mouse button, in any window. Scrolling and
+mouse movement do not count. Only totals are kept; which keys you press is never
+stored.
 
-Once started, it will display an APM counter that resets every minute and display the average Action Per Minute calculated in one minute every 100ms.
+Linux with X11 only. Without a display the counter exits and the status bar hides it.
 
-It only counts on a key/button release. Scroll wheel and mouse movement aren't used in the script.
+## Install
 
-For now, to shutdown the application, just press the **End** key.
+    ./build.sh
 
-## crates.io dependencies
+This builds the counter and installs it to `~/.tmux/bin/apm_counter`. Then reload
+the tmux config (prefix + r). `setup.sh` runs this too if Rust is installed, and
+skips the counter if it is not.
 
- - [eframe](https://crates.io/crates/eframe) -> [egui](https://crates.io/crates/egui)
- - [rdev](https://crates.io/crates/rdev)
- - [tokio](https://crates.io/crates/tokio)
+`config/plugins.conf` starts the counter and `config/status_bar.conf` displays
+it. Reloading the config keeps the running counter and its average. To restart
+it, for example after an update, run `pkill -x apm_counter` and reload.
+
+## How it works
+
+[rdev](https://crates.io/crates/rdev) listens for X11 input events. Once a second
+the counter sets the tmux options `@apm` and `@apm_avg` if they changed. It exits
+when the tmux server does.
