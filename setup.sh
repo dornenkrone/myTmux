@@ -39,6 +39,17 @@ git clone https://github.com/dornenkrone/my_currentpanehostname.tmux.git $PLUGIN
 cd $PLUGIN_DIR/tmux-mem-cpu-load
 /bin/sh compile.sh
 
+# build the APM counter (optional, needs Rust)
+# rustup installs cargo here, which may not be on PATH in this shell
+PATH="$PATH:$HOME/.cargo/bin"
+if ! command -v cargo >/dev/null 2>&1; then
+  APM_STATUS="No Rust environment found (cargo is missing): the APM counter will not be included. Install Rust from https://rustup.rs, then run $CWD/src/APM-Counter/build.sh"
+elif bash "$CWD/src/APM-Counter/build.sh"; then
+  APM_STATUS="APM counter installed"
+else
+  APM_STATUS="APM counter build failed (see the output above): it will not be included. To retry, run $CWD/src/APM-Counter/build.sh"
+fi
+
 # reload tmux config
 # tmux source-file ~/.tmux.conf
 
@@ -47,3 +58,5 @@ echo "magicTmux installation Finished"
 echo "More about the custumized tmuxconfig, visit: https://github.com/dornenkrone/magicTmux"
 
 echo "Config Updated"
+
+echo "$APM_STATUS"
